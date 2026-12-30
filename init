@@ -1,0 +1,378 @@
+#!/bin/sh
+# boot menu for the googlebook. depthcharge boots this as the initramfs of a small
+# loader kernel. it finds boot loader spec entries (loader/entries/*.conf) on any
+# disk, shows a menu, and kexecs the chosen kernel.
+
+/bin/busybox --install -s /bin
+
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /run /tmp /mnt
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+
+# keep kernel messages off the menu. dmesg still has them.
+dmesg -n 1
+
+timeout=3
+board_args=$(cat /etc/loader/board-cmdline)
+entries=/run/entries
+status=
+
+# mount options that stop a read-only mount from replaying the journal, so a
+# disk we only look at is never written to
+ro_opts() {
+	case "$1" in
+	ext2|ext3|ext4) echo ro,noload ;;
+	xfs) echo ro,norecovery ;;
+	btrfs) echo ro,rescue=nologreplay ;;
+	*) echo ro ;;
+	esac
+}
+
+add_entry() {
+	conf=$1 prefix=$2 dev=$3
+	title= version= linux= initrd= options=
+	while read -r key rest; do
+		case "$key" in
+		title) title=$rest ;;
+		version) version=$rest ;;
+		linux) linux=$rest ;;
+		initrd) initrd="$initrd $rest" ;;
+		options) options="$options $rest" ;;
+		esac
+	done < "$conf"
+	[ -n "$linux" ] && [ -f "$prefix$linux" ] || return
+
+	# fedora's entries carry grub variables like $tuned_initrd. they're empty
+	# unless grub sets them, so drop them.
+	initrd=$(echo "$initrd" | tr ' ' '\n' | grep -v '^\$' | tr '\n' ' ')
+	options=$(echo "$options" | tr ' ' '\n' | grep -v '^\$' | tr '\n' ' ')
+
+	id=$(basename "$conf" .conf)
+	# rescue entries sort after everything else
+	case "$id" in *rescue*) rank=1 ;; *) rank=0 ;; esac
+	d=$entries/$(printf '%04d' "$count")
+	mkdir -p "$d"
+	echo "${title:-$id}" > "$d/title"
+	echo "$rank $version" > "$d/sortkey"
+	echo "$id" > "$d/id"
+	echo "$prefix" > "$d/prefix"
+	echo "$linux" > "$d/linux"
+	echo "$initrd" > "$d/initrd"
+	echo "$options" > "$d/options"
+	echo "$dev" > "$d/dev"
+	count=$((count + 1))
+}
+
+scan() {
+	umount /mnt/* 2> /dev/null
+	rm -rf $entries /run/saved
+	mkdir -p $entries
+	count=0
+	for sys in /sys/class/block/*; do
+		name=${sys##*/}
+		case "$name" in loop*|ram*|zram*|dm-*) continue ;; esac
+		type=$(blkid "/dev/$name" 2> /dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p')
+		case "$type" in ext2|ext3|ext4|vfat|btrfs|xfs) ;; *) continue ;; esac
+		mkdir -p "/mnt/$name"
+		mount -t "$type" -o "$(ro_opts "$type")" "/dev/$name" "/mnt/$name" 2> /dev/null || continue
+		found=0
+		# a separate /boot partition, /boot as a directory, and /boot inside
+		# fedora's btrfs root subvolume
+		for prefix in "/mnt/$name" "/mnt/$name/boot" "/mnt/$name/root/boot"; do
+			for conf in "$prefix"/loader/entries/*.conf; do
+				[ -f "$conf" ] || continue
+				add_entry "$conf" "$prefix" "$name"
+				found=1
+			done
+			saved=$(sed -n 's/^saved_entry=//p' "$prefix/grub2/grubenv" 2> /dev/null)
+			[ -n "$saved" ] && [ ! -s /run/saved ] && echo "$saved" > /run/saved
+		done
+		[ $found = 1 ] || umount "/mnt/$name"
+	done
+
+	# newest version first, rescue entries last. busybox sort can't version-sort
+	# on one key, so do each group separately.
+	order=$(for rank in 0 1; do
+		for d in $entries/*/; do
+			[ -f "$d/sortkey" ] || continue
+			read -r r version < "$d/sortkey"
+			[ "$r" = $rank ] && echo "$version ${d%/}"
+		done | sort -rV | awk '{print $NF}'
+	done)
+	total=$(echo "$order" | grep -c .)
+
+	selected=1
+	default=0
+	if [ -s /run/saved ]; then
+		n=1
+		for d in $order; do
+			[ "$(cat "$d/id")" = "$(cat /run/saved)" ] && selected=$n && default=$n
+			n=$((n + 1))
+		done
+	fi
+}
+
+entry_dir() {
+	echo "$order" | sed -n "${1}p"
+}
+
+# everything is placed with cursor addressing and each line is cleared as
+# it's written, so a redraw doesn't blank the screen first and doesn't flicker
+at() {
+	printf '\033[%d;%dH\033[K' "$1" "$2"
+}
+
+spaces() {
+	printf '%*s' "$1" ''
+}
+
+# one line of text for the battery, or nothing if the loader kernel has no
+# driver that reports one
+battery() {
+	for b in /sys/class/power_supply/*; do
+		[ "$(cat "$b/type" 2> /dev/null)" = Battery ] || continue
+		pct=$(cat "$b/capacity" 2> /dev/null) || continue
+		state=$(cat "$b/status" 2> /dev/null | tr 'A-Z' 'a-z')
+		echo "battery $pct%${state:+, $state}"
+		return
+	done
+}
+
+# draw [seconds left]. with a number it shows the countdown under the list.
+draw() {
+	set -- "$1" $(stty size < /dev/console 2> /dev/null)
+	rows=${2:-25} cols=${3:-80}
+	# a serial console reports 0 0
+	[ "$rows" -ge 10 ] && [ "$cols" -ge 40 ] || { rows=25; cols=80; }
+	width=$((cols - 8))
+	[ $width -gt 84 ] && width=84
+	left=$(((cols - width) / 2 + 1))
+	inner=$((width - 2))
+
+	# two lines per entry. if they don't all fit, show a window around the
+	# selected one.
+	room=$(((rows - 14) / 2))
+	[ $room -lt 1 ] && room=1
+	first=1
+	[ "$total" -gt $room ] && first=$((selected - room / 2))
+	[ $first -gt $((total - room + 1)) ] && first=$((total - room + 1))
+	[ $first -lt 1 ] && first=1
+	shown=$total
+	[ $shown -gt $room ] && shown=$room
+	[ $shown -lt 1 ] && shown=1
+	top=$(((rows - shown * 2 - 9) / 2))
+	[ $top -lt 1 ] && top=1
+
+	printf '\033[?25l\033[0m'
+	row=1
+	while [ $row -lt $top ]; do at $row 1; row=$((row + 1)); done
+	at $top $left
+	printf '\033[1mGooglebook\033[0m'
+	info=$(battery)
+	[ -n "$info" ] && printf '\033[%d;%dH\033[2m%s\033[0m' $top $((left + width - ${#info})) "$info"
+	at $((top + 1)) 1
+
+	bar=$(spaces $inner | sed 's/ /─/g')
+	at $((top + 2)) $left
+	printf '\033[2m┌%s┐\033[0m' "$bar"
+	row=$((top + 3))
+	n=1
+	for e in $order; do
+		if [ $n -ge $first ] && [ $n -lt $((first + shown)) ]; then
+			title=$(cat "$e/title")
+			read -r r version < "$e/sortkey"
+			# fedora puts the kernel version in the title. it gets its own line here.
+			[ -n "$version" ] && title=$(echo "$title" | sed "s| *($version)||")
+			detail="${version:-$(cat "$e/id")}  on $(cat "$e/dev")"
+			[ $n = "$default" ] && detail="$detail  (default)"
+			title=$(echo "$title" | cut -c1-$((inner - 4)))
+			detail=$(echo "$detail" | cut -c1-$((inner - 4)))
+			if [ $n = "$selected" ]; then mark='>' style='\033[44;97m' dim='\033[44;37m'
+			else mark=' ' style='\033[0m' dim='\033[2m'; fi
+			at $row $left
+			printf "\033[2m│\033[0m$style %s %-$((inner - 3))s\033[0m\033[2m│\033[0m" "$mark" "$title"
+			at $((row + 1)) $left
+			printf "\033[2m│\033[0m$dim   %-$((inner - 3))s\033[0m\033[2m│\033[0m" "$detail"
+			row=$((row + 2))
+		fi
+		n=$((n + 1))
+	done
+	if [ "$total" = 0 ]; then
+		at $row $left
+		printf "\033[2m│\033[0m %-$((inner - 1))s\033[2m│\033[0m" "no boot entries found on any disk"
+		at $((row + 1)) $left
+		printf "\033[2m│\033[0m %-$((inner - 1))s\033[2m│\033[0m" "s opens a shell"
+		row=$((row + 2))
+	fi
+	at $row $left
+	printf '\033[2m└%s┘\033[0m' "$bar"
+	[ "$total" -gt $shown ] && printf '\033[%d;%dH\033[2m %d of %d \033[0m' $row $((left + width - 12)) "$selected" "$total"
+
+	at $((row + 1)) 1
+	at $((row + 2)) $left
+	if [ -n "$1" ]; then
+		done_cells=$(((timeout - $1) * 24 / timeout))
+		printf '\033[36m%s\033[0m\033[2m%s\033[0m  booting in %ds, any key stops' \
+			"$(spaces $done_cells | sed 's/ /█/g')" "$(spaces $((24 - done_cells)) | sed 's/ /░/g')" "$1"
+	elif [ -n "$status" ]; then
+		printf '\033[31m%s\033[0m' "$(echo "$status" | cut -c1-$width)"
+	fi
+	at $((row + 3)) 1
+	at $((row + 4)) $left
+	printf '\033[2mup/down\033[0m select   \033[2menter\033[0m boot   \033[2me\033[0m options   \033[2ms\033[0m shell   \033[2md\033[0m look for disks again   \033[2mr\033[0m reboot   \033[2mp\033[0m power off'
+	printf '\033[%d;1H\033[J' $((row + 5))
+}
+
+# writes the raw arm64 Image for a kernel file to $2. handles a raw Image, a
+# gzip'd one, and efi zboot images (what fedora ships).
+unpack_kernel() {
+	magic=$(head -c 8 "$1" | hexdump -v -e '1/1 "%02x"')
+	case "$magic" in
+	1f8b*) zcat "$1" > "$2" ;;
+	4d5a00007a696d67)
+		off=$(hexdump -s 8 -n 4 -e '1/4 "%u"' "$1")
+		size=$(hexdump -s 12 -n 4 -e '1/4 "%u"' "$1")
+		kind=$(dd if="$1" bs=1 skip=24 count=8 2> /dev/null | tr -d '\0')
+		case "$kind" in
+		gzip) decomp=zcat ;;
+		zstd*) decomp="zstd -dc" ;;
+		xz|lzma) decomp=xzcat ;;
+		*) status="unsupported kernel compression: $kind"; return 1 ;;
+		esac
+		tail -c +$((off + 1)) "$1" | head -c "$size" | $decomp > "$2" || { status="could not decompress the kernel"; return 1; }
+		;;
+	*) cp "$1" "$2" ;;
+	esac
+	[ "$(dd if="$2" bs=1 skip=56 count=4 2> /dev/null)" = "ARMd" ] || { status="not an arm64 kernel image"; return 1; }
+}
+
+# the next kernel can't drive a usb controller that was still running a device
+# when this one jumped to it: the controller on the port the install stick is
+# in stops answering as soon as the stick enumerates. so hand them over shut
+# down. everything needed from the disks is in ram by then.
+usb_controllers() {
+	if [ "$1" = unbind ]; then
+		ls /sys/bus/platform/drivers/dwc3-qcom/ | grep '\.usb$' > /run/usb-controllers
+	fi
+	for c in $(cat /run/usb-controllers 2> /dev/null); do
+		echo "$c" > "/sys/bus/platform/drivers/dwc3-qcom/$1" 2> /dev/null
+	done
+}
+
+boot() {
+	d=$(entry_dir "$1")
+	[ -n "$d" ] || return
+	prefix=$(cat "$d/prefix")
+	status=
+	draw
+	printf '\033[%d;%dH\033[Kloading %s' $((row + 2)) $left "$(cat "$d/title" | cut -c1-$((width - 8)))"
+
+	unpack_kernel "$prefix$(cat "$d/linux")" /run/Image || return
+	initrd=-
+	: > /run/initrd
+	for f in $(cat "$d/initrd"); do
+		cat "$prefix$f" >> /run/initrd || { status="could not read $f"; return; }
+		initrd=/run/initrd
+	done
+
+	cmdline="$(cat "$d/options") $extra_args $board_args"
+	umount /mnt/* 2> /dev/null
+	usb_controllers unbind
+	kexec-file /run/Image "$initrd" "$cmdline" 2> /run/kexec.err
+	# only reached if kexec failed. the disks were unmounted, so look again.
+	status="boot failed: $(cat /run/kexec.err)"
+	usb_controllers bind
+	sleep 2
+	scan
+}
+
+shell() {
+	printf '\033[0m\033[?25h\033[2J\033[H'
+	echo "rescue shell. exit returns to the boot menu."
+	echo "  dmesg | less             kernel log"
+	echo "  cat /sys/firmware/log    firmware log"
+	echo "  udhcpc -i eth0           get an address on wired ethernet"
+	echo
+	dmesg -n 4
+	setsid cttyhack sh -l
+	dmesg -n 1
+	printf '\033[2J'
+	scan
+}
+
+edit_options() {
+	d=$(entry_dir "$selected")
+	[ -n "$d" ] || return
+	printf '\033[0m\033[?25h\033[2J\033[H\n  %s\n\n  options:\n  %s\n\n  extra options for this boot: ' \
+		"$(cat "$d/title")" "$(cat "$d/options")"
+	read -r extra_args < /dev/console
+	printf '\033[2J'
+}
+
+# returns one of: up down enter or the key itself. empty on timeout.
+read_key() {
+	key=
+	IFS= read -rsn1 ${1:+-t "$1"} key < /dev/console || { [ -n "$1" ] && return 1; }
+	case "$key" in
+	"") echo enter ;;
+	"$(printf '\033')")
+		# arrow keys arrive as esc [ A / esc [ B
+		IFS= read -rsn2 -t 1 rest < /dev/console
+		case "$rest" in "[A") echo up ;; "[B") echo down ;; *) echo esc ;; esac
+		;;
+	k) echo up ;;
+	j) echo down ;;
+	*) echo "$key" ;;
+	esac
+}
+
+# disks can take a moment to appear, usb ones especially. media that names its
+# own default entry isn't done until that entry shows up: the internal disk
+# answers first, and stopping at its entries leaves the stick's out.
+want=$(cat /etc/loader/default-id 2> /dev/null)
+tries=0
+limit=10
+[ -n "$want" ] && limit=40
+while :; do
+	scan
+	if [ -n "$want" ]; then
+		grep -qx "$want" $entries/*/id 2> /dev/null && break
+	elif [ "$total" -gt 0 ]; then
+		break
+	fi
+	tries=$((tries + 1))
+	[ $tries -ge $limit ] && break
+	[ -n "$want" ] && printf '\r  waiting for the install media (%s)  ' $((limit - tries))
+	sleep 0.5
+done
+
+extra_args=
+remaining=$timeout
+[ "$total" = 0 ] && remaining=0
+printf '\033[2J'
+while [ $remaining -gt 0 ]; do
+	draw "$remaining"
+	if key=$(read_key 1); then
+		remaining=-1
+		break
+	fi
+	remaining=$((remaining - 1))
+done
+[ $remaining = 0 ] && [ "$total" -gt 0 ] && boot "$selected"
+
+while :; do
+	draw
+	case "$(read_key)" in
+	up) [ "$selected" -gt 1 ] && selected=$((selected - 1)) ;;
+	down) [ "$selected" -lt "$total" ] && selected=$((selected + 1)) ;;
+	enter) boot "$selected" ;;
+	e) edit_options ;;
+	s) shell ;;
+	d) scan ;;
+	r) reboot -f ;;
+	p) poweroff -f ;;
+	esac
+done
